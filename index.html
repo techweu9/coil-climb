@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>Coil Climb</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #0a0a12;
+    overflow: hidden;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #hud {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    color: #eaf6ff;
+  }
+  #turnBanner {
+    position: absolute;
+    top: 18px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-weight: 700;
+    font-size: 20px;
+    text-shadow: 0 2px 8px rgba(0,0,0,0.6);
+  }
+  #diceValue {
+    position: absolute;
+    top: 18px;
+    right: 20px;
+    font-weight: 700;
+    font-size: 28px;
+    text-shadow: 0 2px 8px rgba(0,0,0,0.6);
+  }
+  #rollBtn {
+    position: absolute;
+    bottom: 36px;
+    left: 50%;
+    transform: translateX(-50%);
+    pointer-events: auto;
+    padding: 14px 34px;
+    font-size: 18px;
+    font-weight: 700;
+    color: #0a0a12;
+    background: #7ff0d6;
+    border: none;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  #rollBtn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  #startPanel, #winPanel {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: rgba(10, 10, 20, 0.55);
+    pointer-events: auto;
+    text-align: center;
+  }
+  #startPanel.hidden, #winPanel.hidden {
+    display: none;
+  }
+  .title {
+    font-size: 40px;
+    font-weight: 700;
+    margin-bottom: 10px;
+  }
+  .subtitle {
+    font-size: 18px;
+    color: #bfe9ff;
+    margin-bottom: 6px;
+  }
+  .footer {
+    font-size: 14px;
+    color: #7d8bb0;
+  }
+  #startBtn, #playAgainBtn {
+    margin-top: 22px;
+    padding: 14px 34px;
+    font-size: 18px;
+    font-weight: 700;
+    color: #0a0a12;
+    background: #7ff0d6;
+    border: none;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+
+<div id="hud">
+  <div id="turnBanner"></div>
+  <div id="diceValue"></div>
+  <button id="rollBtn">Roll</button>
+
+  <div id="startPanel">
+    <div class="title">COIL CLIMB</div>
+    <div class="subtitle">Classic snakes &amp; ladders, in 3D</div>
+    <div class="footer">Weu Studios</div>
+    <button id="startBtn">Play</button>
+  </div>
+
+  <div id="winPanel" class="hidden">
+    <div class="title" id="winTitle"></div>
+    <div class="subtitle" id="winSubtitle"></div>
+    <button id="playAgainBtn">Play Again</button>
+  </div>
+</div>
+
+<!-- Playables SDK: MUST be loaded before any game code. No-ops when served outside YouTube. -->
+<script src="https://www.youtube.com/game_api/v1"></script>
+<script src="game-logic.js"></script>
+<script type="module" src="render.js"></script>
+</body>
+</html>
