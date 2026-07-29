@@ -158,8 +158,13 @@ function logError() {
 const canvas = document.getElementById("stage");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0a0a16);
+scene.fog = new THREE.Fog(0x0a0a16, 14, 28);
 
 const CELL = 1; // world units per board cell
 const BOARD_COLS = 10;
@@ -183,17 +188,29 @@ function resize() {
 window.addEventListener("resize", resize);
 resize();
 
-const ambient = new THREE.AmbientLight(0x8899cc, 0.7);
+const ambient = new THREE.AmbientLight(0x8899cc, 0.55);
 scene.add(ambient);
-const sun = new THREE.DirectionalLight(0xffffff, 1.1);
-sun.position.set(6, 14, 8);
+const fill = new THREE.HemisphereLight(0x9fd8ff, 0x1a1428, 0.35);
+scene.add(fill);
+const sun = new THREE.DirectionalLight(0xfff4e0, 1.3);
+sun.position.set(BOARD_WIDTH / 2 + 5, 11, BOARD_DEPTH / 2 + 6);
+sun.target.position.set(BOARD_WIDTH / 2, 0, BOARD_DEPTH / 2);
 sun.castShadow = true;
-sun.shadow.mapSize.set(1024, 1024);
-sun.shadow.camera.left = -12;
-sun.shadow.camera.right = 12;
-sun.shadow.camera.top = 12;
-sun.shadow.camera.bottom = -12;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0015;
+// Sized to actually fit the board's real footprint (10 x 5 units), not the old 10x10 board.
+const shadowHalfWidth = Math.max(BOARD_WIDTH, BOARD_DEPTH) / 2 + 2;
+sun.shadow.camera.left = -shadowHalfWidth;
+sun.shadow.camera.right = shadowHalfWidth;
+sun.shadow.camera.top = shadowHalfWidth;
+sun.shadow.camera.bottom = -shadowHalfWidth;
+sun.shadow.camera.near = 2;
+sun.shadow.camera.far = 30;
 scene.add(sun);
+scene.add(sun.target);
+const rim = new THREE.DirectionalLight(0x7fc9ff, 0.4);
+rim.position.set(BOARD_WIDTH / 2 - 8, 6, BOARD_DEPTH / 2 - 6);
+scene.add(rim);
 
 // ---------- Board texture (checkerboard + numbers, drawn once) ----------
 function cellCenterXZ(cell) {
@@ -243,6 +260,15 @@ boardMesh.position.set(BOARD_WIDTH / 2, -0.2, BOARD_DEPTH / 2);
 boardMesh.receiveShadow = true;
 scene.add(boardMesh);
 
+// A wider, darker plinth beneath the board so it reads as sitting on a table,
+// not floating in empty space.
+const plinthMat = new THREE.MeshStandardMaterial({ color: 0x0d0d18, roughness: 0.85 });
+const plinth = new THREE.Mesh(new THREE.BoxGeometry(BOARD_WIDTH + 1, 0.3, BOARD_DEPTH + 1), plinthMat);
+plinth.position.set(BOARD_WIDTH / 2, -0.55, BOARD_DEPTH / 2);
+plinth.receiveShadow = true;
+plinth.castShadow = true;
+scene.add(plinth);
+
 // ---------- Ladders ----------
 const ladderGroup = new THREE.Group();
 scene.add(ladderGroup);
@@ -257,20 +283,24 @@ function buildLadder(fromCell, toCell) {
   const angle = Math.atan2(dz, dx);
   const group = new THREE.Group();
   const railOffset = 0.12;
-  const railGeo = new THREE.CylinderGeometry(0.03, 0.03, length, 6);
+  const railRadius = 0.03;
+  const railGeo = new THREE.CylinderGeometry(railRadius, railRadius, length, 8);
   for (const side of [-1, 1]) {
     const rail = new THREE.Mesh(railGeo, ladderMat);
     rail.rotation.z = Math.PI / 2;
-    rail.position.set(length / 2, 0.05, side * railOffset);
+    rail.position.set(length / 2, railRadius, side * railOffset); // sits flush on the board
     rail.castShadow = true;
+    rail.receiveShadow = true;
     group.add(rail);
   }
   const rungCount = Math.max(3, Math.floor(length / 0.5));
-  const rungGeo = new THREE.CylinderGeometry(0.025, 0.025, railOffset * 2, 6);
+  const rungRadius = 0.025;
+  const rungGeo = new THREE.CylinderGeometry(rungRadius, rungRadius, railOffset * 2, 8);
   for (let i = 1; i < rungCount; i++) {
     const rung = new THREE.Mesh(rungGeo, ladderMat);
     rung.rotation.x = Math.PI / 2;
-    rung.position.set((length * i) / rungCount, 0.05, 0);
+    rung.position.set((length * i) / rungCount, rungRadius, 0);
+    rung.castShadow = true;
     group.add(rung);
   }
   group.position.set(a.x, 0, a.z);
@@ -285,43 +315,154 @@ for (const [from, to] of GameLogic.LADDERS) {
 // ---------- Snakes ----------
 const snakeGroup = new THREE.Group();
 scene.add(snakeGroup);
-const snakeMat = new THREE.MeshStandardMaterial({ color: 0x3fae6a, roughness: 0.5 });
 const snakeCurves = new Map(); // headCell -> THREE.CatmullRomCurve3
+const SNAKE_COLORS = [0x3fae6a, 0x8a6d3b, 0x2f6b4f, 0xb0552e, 0x4d7a2f, 0x6b4423];
+const HEAD_RADIUS = 0.16;
+const TAIL_RADIUS = 0.045;
 
-function buildSnake(headCell, tailCell) {
+function buildScaleTexture(baseColorHex) {
+  const size = 128;
+  const cvs = document.createElement("canvas");
+  cvs.width = size;
+  cvs.height = size;
+  const c = cvs.getContext("2d");
+  const base = new THREE.Color(baseColorHex);
+  const light = base.clone().offsetHSL(0, 0.05, 0.1);
+  const dark = base.clone().offsetHSL(0, 0.05, -0.15);
+  c.fillStyle = "#" + base.getHexString();
+  c.fillRect(0, 0, size, size);
+  const rows = 7;
+  const cols = 6;
+  const cw = size / cols;
+  const ch = size / rows;
+  for (let r = -1; r <= rows; r++) {
+    for (let col = -1; col <= cols; col++) {
+      const offsetX = (r % 2 !== 0 ? cw * 0.5 : 0);
+      const cx = col * cw + offsetX;
+      const cy = r * ch;
+      c.beginPath();
+      c.ellipse(cx + cw / 2, cy + ch / 2, cw * 0.46, ch * 0.46, 0, 0, Math.PI * 2);
+      c.fillStyle = "#" + light.getHexString();
+      c.fill();
+      c.lineWidth = 2;
+      c.strokeStyle = "#" + dark.getHexString();
+      c.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(cvs);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(6, 2);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// THREE's built-in TubeGeometry has a constant radius; snakes need to taper from a
+// thick head to a thin tail, so this builds the tube manually, sweeping a
+// linearly-shrinking circle of vertices along the curve using its Frenet frames.
+function buildTaperedTube(curve, segments, radialSegments, headRadius, tailRadius) {
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+  const indices = [];
+  const frames = curve.computeFrenetFrames(segments, false);
+
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments;
+    const radius = headRadius + (tailRadius - headRadius) * t;
+    const point = curve.getPointAt(t);
+    const normal = frames.normals[i];
+    const binormal = frames.binormals[i];
+    for (let j = 0; j <= radialSegments; j++) {
+      const v = (j / radialSegments) * Math.PI * 2;
+      const sin = Math.sin(v);
+      const cos = -Math.cos(v);
+      const nx = cos * normal.x + sin * binormal.x;
+      const ny = cos * normal.y + sin * binormal.y;
+      const nz = cos * normal.z + sin * binormal.z;
+      positions.push(point.x + nx * radius, point.y + ny * radius, point.z + nz * radius);
+      normals.push(nx, ny, nz);
+      uvs.push(t, j / radialSegments);
+    }
+  }
+  for (let i = 0; i < segments; i++) {
+    for (let j = 0; j < radialSegments; j++) {
+      const a = (radialSegments + 1) * i + j;
+      const b = (radialSegments + 1) * (i + 1) + j;
+      const c = (radialSegments + 1) * (i + 1) + (j + 1);
+      const d = (radialSegments + 1) * i + (j + 1);
+      indices.push(a, b, d, b, c, d);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setIndex(indices);
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  return geo;
+}
+
+function buildSnake(headCell, tailCell, colorHex) {
   const a = cellCenterXZ(headCell);
   const b = cellCenterXZ(tailCell);
   const mid1 = { x: a.x + (b.x - a.x) * 0.33 + (Math.random() - 0.5) * 1.2, z: a.z + (b.z - a.z) * 0.33 + (Math.random() - 0.5) * 1.2 };
   const mid2 = { x: a.x + (b.x - a.x) * 0.66 + (Math.random() - 0.5) * 1.2, z: a.z + (b.z - a.z) * 0.66 + (Math.random() - 0.5) * 1.2 };
+  // y at each control point matches the taper so the body rests flush on the board
+  // along its whole length, not just at the head.
   const curve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(a.x, 0.15, a.z),
-    new THREE.Vector3(mid1.x, 0.15, mid1.z),
-    new THREE.Vector3(mid2.x, 0.15, mid2.z),
-    new THREE.Vector3(b.x, 0.15, b.z),
+    new THREE.Vector3(a.x, HEAD_RADIUS, a.z),
+    new THREE.Vector3(mid1.x, HEAD_RADIUS * 0.6 + TAIL_RADIUS * 0.4, mid1.z),
+    new THREE.Vector3(mid2.x, HEAD_RADIUS * 0.3 + TAIL_RADIUS * 0.7, mid2.z),
+    new THREE.Vector3(b.x, TAIL_RADIUS, b.z),
   ]);
   snakeCurves.set(headCell, curve);
-  const tubeGeo = new THREE.TubeGeometry(curve, 40, 0.09, 8, false);
+
+  const skinTexture = buildScaleTexture(colorHex);
+  const snakeMat = new THREE.MeshStandardMaterial({ map: skinTexture, roughness: 0.45, metalness: 0.05 });
+  const tubeGeo = buildTaperedTube(curve, 48, 10, HEAD_RADIUS, TAIL_RADIUS);
   const tube = new THREE.Mesh(tubeGeo, snakeMat);
   tube.castShadow = true;
+  tube.receiveShadow = true;
   snakeGroup.add(tube);
 
-  const headMesh = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 12), snakeMat);
   const headPos = curve.getPointAt(0);
+  const tangent = curve.getTangentAt(0).normalize();
+  const headMat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.4 });
+  const headMesh = new THREE.Mesh(new THREE.SphereGeometry(HEAD_RADIUS * 1.05, 16, 12), headMat);
+  headMesh.scale.set(1.15, 0.85, 1.3);
   headMesh.position.copy(headPos);
+  headMesh.lookAt(headPos.clone().add(tangent));
+  headMesh.castShadow = true;
   headMesh.name = "snakeHead_" + headCell;
   snakeGroup.add(headMesh);
 
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x0a0a12 });
   for (const side of [-1, 1]) {
-    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.025, 6, 6), new THREE.MeshStandardMaterial({ color: 0xffffff }));
-    eye.position.set(headPos.x, headPos.y + 0.06, headPos.z + side * 0.06);
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.028, 8, 8), eyeMat);
+    const perp = new THREE.Vector3(-tangent.z, 0, tangent.x);
+    eye.position.copy(headPos)
+      .addScaledVector(tangent, HEAD_RADIUS * 0.55)
+      .addScaledVector(perp, side * HEAD_RADIUS * 0.5)
+      .add(new THREE.Vector3(0, HEAD_RADIUS * 0.35, 0));
     snakeGroup.add(eye);
   }
+
+  // Small forked tongue poking out in front of the head.
+  const tongueMat = new THREE.MeshStandardMaterial({ color: 0xd63a5a });
+  const tongue = new THREE.Mesh(new THREE.ConeGeometry(0.012, 0.16, 4), tongueMat);
+  tongue.position.copy(headPos).addScaledVector(tangent, HEAD_RADIUS * 1.15);
+  tongue.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tangent);
+  tongue.rotateX(Math.PI / 2);
+  snakeGroup.add(tongue);
+
   return headMesh;
 }
 
 const snakeHeadMeshes = new Map();
+let snakeColorIndex = 0;
 for (const [head, tail] of GameLogic.SNAKES) {
-  snakeHeadMeshes.set(head, buildSnake(head, tail));
+  snakeHeadMeshes.set(head, buildSnake(head, tail, SNAKE_COLORS[snakeColorIndex % SNAKE_COLORS.length]));
+  snakeColorIndex++;
 }
 
 // ---------- Dice ----------
@@ -358,6 +499,13 @@ diceMesh.castShadow = true;
 diceMesh.position.set(BOARD_WIDTH + 1.2, 1, BOARD_DEPTH - 1);
 scene.add(diceMesh);
 
+// A small tray so the dice visibly rests on something instead of floating in empty space.
+const trayMat = new THREE.MeshStandardMaterial({ color: 0x1c1c30, roughness: 0.7 });
+const diceTray = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.05, 0.5, 24), trayMat);
+diceTray.position.set(diceMesh.position.x, 0.5, diceMesh.position.z);
+diceTray.receiveShadow = true;
+scene.add(diceTray);
+
 // Rotation (Euler, radians) that puts the face showing `value` pointing +Y (up).
 const DICE_UP_ROTATION = {
   1: new THREE.Euler(0, 0, Math.PI / 2), // +x face up
@@ -368,15 +516,33 @@ const DICE_UP_ROTATION = {
   4: new THREE.Euler(-Math.PI / 2, 0, 0), // -z face up
 };
 
-// ---------- Tokens ----------
-const OFFBOARD_POS = { player: new THREE.Vector3(-1.2, 0.25, BOARD_DEPTH - 1), ai: new THREE.Vector3(-1.2, 0.25, BOARD_DEPTH - 2) };
-const tokenMat = { player: new THREE.MeshStandardMaterial({ color: 0x7ff0d6 }), ai: new THREE.MeshStandardMaterial({ color: 0xffb64d }) };
+// ---------- Tokens (simple stylized pawns: cone body + head, not a plain sphere) ----------
+const OFFBOARD_POS = { player: new THREE.Vector3(-1.2, 0, BOARD_DEPTH - 1), ai: new THREE.Vector3(-1.2, 0, BOARD_DEPTH - 2) };
+const PAWN_BODY_HEIGHT = 0.3;
+const PAWN_HEAD_RADIUS = 0.12;
+const PAWN_TOTAL_HEIGHT = PAWN_BODY_HEIGHT + PAWN_HEAD_RADIUS * 2;
+
+function buildPawn(colorHex) {
+  const mat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.35, metalness: 0.1 });
+  const group = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.ConeGeometry(0.14, PAWN_BODY_HEIGHT, 16), mat);
+  body.position.y = PAWN_BODY_HEIGHT / 2; // cone is centered on its own origin; this rests its base at group-y 0
+  body.castShadow = true;
+  body.receiveShadow = true;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(PAWN_HEAD_RADIUS, 16, 16), mat);
+  head.position.y = PAWN_BODY_HEIGHT + PAWN_HEAD_RADIUS;
+  head.castShadow = true;
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.02, 8, 16), mat);
+  collar.position.y = PAWN_BODY_HEIGHT - 0.02;
+  collar.rotation.x = Math.PI / 2;
+  group.add(body, head, collar);
+  return group;
+}
+
 const tokenMesh = {
-  player: new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16), tokenMat.player),
-  ai: new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16), tokenMat.ai),
+  player: buildPawn(0x7ff0d6),
+  ai: buildPawn(0xffb64d),
 };
-tokenMesh.player.castShadow = true;
-tokenMesh.ai.castShadow = true;
 tokenMesh.player.position.copy(OFFBOARD_POS.player);
 tokenMesh.ai.position.copy(OFFBOARD_POS.ai);
 scene.add(tokenMesh.player, tokenMesh.ai);
@@ -385,7 +551,7 @@ function tokenTargetPos(cell, who) {
   if (cell <= 0) return OFFBOARD_POS[who].clone();
   const { x, z } = cellCenterXZ(cell);
   const stack = who === "ai" ? 0.12 : -0.12;
-  return new THREE.Vector3(x + stack, 0.25, z);
+  return new THREE.Vector3(x + stack, 0, z);
 }
 
 // ---------- Win celebration: confetti ----------
@@ -501,7 +667,7 @@ async function animateTokenPath(who, path) {
     const start = mesh.position.clone();
     await tween(0.22, (p) => {
       mesh.position.lerpVectors(start, target, p);
-      mesh.position.y = 0.25 + Math.sin(p * Math.PI) * 0.18;
+      mesh.position.y = Math.sin(p * Math.PI) * 0.18;
     });
   }
 }
@@ -514,7 +680,7 @@ async function animateLadderClimb(who, fromCell, toCell) {
   await tween(0.7, (p) => {
     const eased = easeInOutQuad(p);
     mesh.position.lerpVectors(start, end, eased);
-    mesh.position.y = 0.25 + eased * (end.y - start.y === 0 ? 1.2 : 0) + Math.abs(Math.sin(p * Math.PI * 4)) * 0.15;
+    mesh.position.y = eased * (end.y - start.y === 0 ? 1.2 : 0) + Math.abs(Math.sin(p * Math.PI * 4)) * 0.15;
   });
 }
 
