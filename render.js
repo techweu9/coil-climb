@@ -50,9 +50,63 @@ function playWinSound() {
   [523, 659, 784, 1046].forEach((f, i) => beep(f, 0.2, "sine", 0.05, i * 0.12));
 }
 
+// ---------- Ambient background pad (procedural, no external audio files) ----------
+let ambientNodes = null;
+
+function startAmbientMusic() {
+  if (!audioEnabled || ambientNodes) return;
+  try {
+    const ac = ensureAudioCtx();
+    const master = ac.createGain();
+    master.gain.value = 0.05;
+    const filter = ac.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.value = 900;
+    master.connect(filter).connect(ac.destination);
+
+    const chordFreqs = [110, 130.81, 164.81, 196]; // A2, C3, E3, G3 - a warm sustained pad
+    const oscillators = chordFreqs.map((freq, i) => {
+      const osc = ac.createOscillator();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      const voiceGain = ac.createGain();
+      voiceGain.gain.value = 0.6 / chordFreqs.length;
+      const lfo = ac.createOscillator();
+      lfo.frequency.value = 0.08 + i * 0.015; // slow, slightly different per voice for movement
+      const lfoGain = ac.createGain();
+      lfoGain.gain.value = 0.15 / chordFreqs.length;
+      lfo.connect(lfoGain).connect(voiceGain.gain);
+      osc.connect(voiceGain).connect(master);
+      osc.start();
+      lfo.start();
+      return { osc, lfo };
+    });
+
+    ambientNodes = { master, oscillators };
+  } catch (e) {
+    /* ambient music is best-effort */
+  }
+}
+
+function stopAmbientMusic() {
+  if (!ambientNodes) return;
+  try {
+    ambientNodes.oscillators.forEach(({ osc, lfo }) => {
+      osc.stop();
+      lfo.stop();
+    });
+    ambientNodes.master.disconnect();
+  } catch (e) {
+    /* best-effort cleanup */
+  }
+  ambientNodes = null;
+}
+
 if (inPlayables) {
   ytgame.system.onAudioEnabledChange((enabled) => {
     audioEnabled = enabled;
+    if (enabled) startAmbientMusic();
+    else stopAmbientMusic();
   });
 }
 
@@ -108,11 +162,14 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0a0a16);
 
 const CELL = 1; // world units per board cell
-const BOARD_UNITS = CELL * 10;
+const BOARD_COLS = 10;
+const BOARD_ROWS = Math.ceil(GameLogic.BOARD_SIZE / BOARD_COLS);
+const BOARD_WIDTH = CELL * BOARD_COLS;
+const BOARD_DEPTH = CELL * BOARD_ROWS;
 
 const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
-const CAMERA_TARGET = new THREE.Vector3(BOARD_UNITS / 2, 0, BOARD_UNITS / 2);
-camera.position.set(BOARD_UNITS / 2, 12, BOARD_UNITS / 2 + 10);
+const CAMERA_TARGET = new THREE.Vector3(BOARD_WIDTH / 2, 0, BOARD_DEPTH / 2);
+camera.position.set(BOARD_WIDTH / 2, 9, BOARD_DEPTH / 2 + 7);
 camera.lookAt(CAMERA_TARGET);
 
 function resize() {
@@ -141,20 +198,19 @@ scene.add(sun);
 // ---------- Board texture (checkerboard + numbers, drawn once) ----------
 function cellCenterXZ(cell) {
   const { row, col } = GameLogic.cellToRowCol(cell);
-  return { x: (col + 0.5) * CELL, z: (9 - row + 0.5) * CELL };
+  return { x: (col + 0.5) * CELL, z: (BOARD_ROWS - 1 - row + 0.5) * CELL };
 }
 
 function buildBoardTexture() {
-  const size = 1000;
+  const cell = 100;
   const cvs = document.createElement("canvas");
-  cvs.width = size;
-  cvs.height = size;
+  cvs.width = cell * BOARD_COLS;
+  cvs.height = cell * BOARD_ROWS;
   const c = cvs.getContext("2d");
-  const cell = size / 10;
-  for (let cellNum = 1; cellNum <= 100; cellNum++) {
+  for (let cellNum = 1; cellNum <= GameLogic.BOARD_SIZE; cellNum++) {
     const { row, col } = GameLogic.cellToRowCol(cellNum);
     const px = col * cell;
-    const py = (9 - row) * cell;
+    const py = (BOARD_ROWS - 1 - row) * cell;
     const dark = (row + col) % 2 === 0;
     c.fillStyle = dark ? "#1c1c30" : "#232342";
     c.fillRect(px, py, cell, cell);
@@ -179,11 +235,11 @@ function buildBoardTexture() {
 }
 
 const boardTexture = buildBoardTexture();
-const boardGeo = new THREE.BoxGeometry(BOARD_UNITS, 0.4, BOARD_UNITS);
+const boardGeo = new THREE.BoxGeometry(BOARD_WIDTH, 0.4, BOARD_DEPTH);
 const sideMat = new THREE.MeshStandardMaterial({ color: 0x14141f, roughness: 0.9 });
 const topMat = new THREE.MeshStandardMaterial({ map: boardTexture, roughness: 0.8 });
 const boardMesh = new THREE.Mesh(boardGeo, [sideMat, sideMat, topMat, sideMat, sideMat, sideMat]);
-boardMesh.position.set(BOARD_UNITS / 2, -0.2, BOARD_UNITS / 2);
+boardMesh.position.set(BOARD_WIDTH / 2, -0.2, BOARD_DEPTH / 2);
 boardMesh.receiveShadow = true;
 scene.add(boardMesh);
 
@@ -299,7 +355,7 @@ const diceFaceValues = [1, 6, 2, 5, 3, 4]; // value shown on +x,-x,+y,-y,+z,-z
 const diceMaterials = diceFaceValues.map((v) => new THREE.MeshStandardMaterial({ map: buildDiceFaceTexture(v), roughness: 0.4 }));
 const diceMesh = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.5), diceMaterials);
 diceMesh.castShadow = true;
-diceMesh.position.set(BOARD_UNITS + 1.2, 1, BOARD_UNITS - 1);
+diceMesh.position.set(BOARD_WIDTH + 1.2, 1, BOARD_DEPTH - 1);
 scene.add(diceMesh);
 
 // Rotation (Euler, radians) that puts the face showing `value` pointing +Y (up).
@@ -313,7 +369,7 @@ const DICE_UP_ROTATION = {
 };
 
 // ---------- Tokens ----------
-const OFFBOARD_POS = { player: new THREE.Vector3(-1.2, 0.25, BOARD_UNITS - 1), ai: new THREE.Vector3(-1.2, 0.25, BOARD_UNITS - 2) };
+const OFFBOARD_POS = { player: new THREE.Vector3(-1.2, 0.25, BOARD_DEPTH - 1), ai: new THREE.Vector3(-1.2, 0.25, BOARD_DEPTH - 2) };
 const tokenMat = { player: new THREE.MeshStandardMaterial({ color: 0x7ff0d6 }), ai: new THREE.MeshStandardMaterial({ color: 0xffb64d }) };
 const tokenMesh = {
   player: new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16), tokenMat.player),
@@ -330,6 +386,50 @@ function tokenTargetPos(cell, who) {
   const { x, z } = cellCenterXZ(cell);
   const stack = who === "ai" ? 0.12 : -0.12;
   return new THREE.Vector3(x + stack, 0.25, z);
+}
+
+// ---------- Win celebration: confetti ----------
+const confettiGroup = new THREE.Group();
+scene.add(confettiGroup);
+let confettiParticles = [];
+const CONFETTI_COLORS = [0x7ff0d6, 0xffb64d, 0xff5d73, 0xffe066, 0x66ccff];
+
+function spawnConfetti() {
+  for (let i = 0; i < 60; i++) {
+    const mat = new THREE.MeshStandardMaterial({ color: CONFETTI_COLORS[i % CONFETTI_COLORS.length] });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.12, 0.18), mat);
+    mesh.position.set(
+      CAMERA_TARGET.x + (Math.random() - 0.5) * 3,
+      4 + Math.random() * 1.5,
+      CAMERA_TARGET.z + (Math.random() - 0.5) * 3
+    );
+    mesh.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+    confettiGroup.add(mesh);
+    confettiParticles.push({
+      mesh,
+      velocity: new THREE.Vector3((Math.random() - 0.5) * 2.5, 2 + Math.random() * 2, (Math.random() - 0.5) * 2.5),
+      spin: new THREE.Vector3((Math.random() - 0.5) * 6, (Math.random() - 0.5) * 6, (Math.random() - 0.5) * 6),
+      life: 2.5 + Math.random(),
+    });
+  }
+}
+
+function updateConfetti(dt) {
+  for (let i = confettiParticles.length - 1; i >= 0; i--) {
+    const p = confettiParticles[i];
+    p.velocity.y -= 4 * dt; // gravity
+    p.mesh.position.addScaledVector(p.velocity, dt);
+    p.mesh.rotation.x += p.spin.x * dt;
+    p.mesh.rotation.y += p.spin.y * dt;
+    p.mesh.rotation.z += p.spin.z * dt;
+    p.life -= dt;
+    if (p.life <= 0) {
+      confettiGroup.remove(p.mesh);
+      p.mesh.geometry.dispose();
+      p.mesh.material.dispose();
+      confettiParticles.splice(i, 1);
+    }
+  }
 }
 
 // ---------- Tween helpers ----------
@@ -486,6 +586,7 @@ async function takeTurn(forcedDiceValue) {
 
 async function onGameWon(winner) {
   playWinSound();
+  spawnConfetti();
   if (winner === "player") {
     totalWins += 1;
     saveGame({ totalWins });
@@ -493,6 +594,7 @@ async function onGameWon(winner) {
   }
   winTitle.textContent = winner === "player" ? "YOU WIN!" : "OPPONENT WINS";
   winSubtitle.textContent = "Total wins: " + totalWins;
+  winPanel.classList.toggle("celebrate", winner === "player");
   winPanel.classList.remove("hidden");
 }
 
@@ -517,6 +619,7 @@ rollBtn.addEventListener("pointerdown", (e) => {
 startBtn.addEventListener("pointerdown", (e) => {
   e.preventDefault();
   if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  startAmbientMusic();
   startPanel.classList.add("hidden");
   startNewGame();
 });
@@ -548,7 +651,10 @@ function frame(t) {
   if (dt < 0) dt = 0;
   if (dt > 0.1) dt = 0.1;
 
-  if (!paused) updateTweens(dt);
+  if (!paused) {
+    updateTweens(dt);
+    updateConfetti(dt);
+  }
 
   renderer.render(scene, camera);
 
